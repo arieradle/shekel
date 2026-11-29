@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-29
+
+### Added
+
+- **Kubernetes integration** (`pip install shekel[k8s]`). When `KUBERNETES_SERVICE_HOST` and `SHEKEL_BUDGET_NAME` are set, the outermost `budget()` in a pod configures itself from the `shekel-budget-{name}` ConfigMap in the pod's namespace. Priority is ConfigMap < env var (`AGENT_BUDGET_USD`) < explicit kwarg.
+  - **Config keys:** `max_usd`, `warn_at`, `max_llm_calls`, `fallback_model` + `fallback_at_pct`, and `per_pod_cap`.
+  - **Kill switch:** set `paused: "true"` in the ConfigMap. A background thread polls it every `SHEKEL_POLL_INTERVAL_SECONDS` (default 10), and the next LLM call raises `BudgetPausedError`, a new `BudgetExceededError` subclass.
+  - **Spend reporting** (`backend: k8s`): each pod writes cumulative `spent_usd` and `call_count` to a `shekel-spend-{pod}` ConfigMap for a controller to aggregate. It flushes every `flush_every_seconds`, every `flush_every_usd`, and on budget exit.
+  - **Distributed enforcement** (`backend: redis` with `REDIS_URL`): every call is recorded to a shared Redis key with a rolling `redis_window_seconds` window (default 1 day).
+  - **Group scoping:** with `scope_group_by: <pod label>` and `scope_mode: shared`, pods that share a label value share one Redis key (or set `SHEKEL_GROUP_VALUE`).
+  - ConfigMap load failures are logged as warnings instead of being silently ignored.
+- Bundled prices for `gemini-3.5-flash-lite` ($0.30 / $2.50 per 1M tokens) and Groq's `openai/gpt-oss-20b` ($0.075 / $0.30 per 1M tokens). These replace `gemini-2.x-flash-lite` and Groq's Llama 3.x models, which their providers have retired.
+
+### Changed
+
+- **`max_usd` now caps LLM and tool spend together**, as the tool-budget docs describe. Budgets that use priced tools (`@tool(price=...)` or `tool_prices`) can now raise earlier than in 1.2.0: a tool call is blocked before it runs when LLM + tool spend plus its price would exceed the limit, and an LLM call raises when LLM + tool spend exceeds it. `b.remaining` now subtracts tool spend. `b.spent` is unchanged (LLM spend only).
+
+### Fixed
+
+- **Nested budgets in Kubernetes.** Only the outermost budget now loads the pod's ConfigMap. Previously every `Budget()` in the pod did, so:
+  - a nested child such as `budget(name="research")` with no `max_usd` silently took on the pod-wide `max_usd`
+  - every child started its own kill-switch poller and spend-reporter threads
+  - the reporters overwrote each other's `shekel-spend-{pod}` ConfigMap, so the reported pod spend was whichever one flushed last
+
+  Children's spend now goes to the outermost budget's kill switch, spend reporter, per-pod cap (which counts spend in still-open children) and Redis key. A child built before its parent was active drops any values it took from the ConfigMap when it is entered as a nested child; explicit kwargs are kept.
+- **Rolling-window budgets blocked every window after the first.** `TemporalBudget` compared lifetime spend against `max_usd` after the backend had already admitted the call for the current window, so once lifetime spend passed the cap, every later call raised `BudgetExceededError`. Local `max_usd`, `warn_at` and fallback checks now use the current window's spend.
+- **Tool USD checks.** The pre-dispatch check compared tool spend alone against `max_usd`, ignored a nested child's auto-capped limit, and skipped `@tool(price=...)` unless the tool was also listed in `tool_prices`.
+- **Distributed Redis accounting missed calls that tripped a local limit.** The per-pod cap, call limit and spend velocity raised before the call's cost reached the shared Redis counter, so other pods could overspend the global cap. Redis accounting now runs first.
+- **The K8s spend reporter reset to $0 on budget re-entry.** A restarted reporter began counting from zero and overwrote the pod's cumulative `spent_usd` in its spend-report ConfigMap. Totals now carry over.
+- `shekel.__version__` reported `1.1.0` in the 1.2.0 release. It now matches the package version, and a test fails if the two drift apart.
+
 ## [1.1.0] - 2026-03-19
 
 ### Added

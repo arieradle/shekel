@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shekel"
-version = "1.2.0"
+version = "1.3.0"
 description = "LLM budget enforcement and cost tracking. Zero config — with budget(max_usd=1.00): run_agent(). Or: shekel run agent.py --budget 1. Works with LangGraph, CrewAI, raw OpenAI/Anthropic/Gemini."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -219,6 +219,9 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["kubernetes", "kubernetes.*"]
 ignore_missing_imports = true
+# Newer kubernetes releases ship partial/inaccurate type hints; shekel uses the
+# client dynamically (and tests mock it), so treat it as untyped everywhere.
+follow_imports = "skip"
 
 [[tool.mypy.overrides]]
 module = ["_pytest", "_pytest.*"]

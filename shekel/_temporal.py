@@ -440,6 +440,27 @@ class TemporalBudget(Budget):
 
         super()._record_spend(cost, model, tokens)
 
+    def _limit_basis_spend(self) -> float:
+        """Spend in the current rolling window, not lifetime spend.
+
+        The backend already enforced the hard USD cap for this window in
+        ``check_and_add``, so lifetime ``_spent`` must not be compared against
+        ``max_usd`` — that would block every window after the first.
+        """
+        if "usd" not in self._caps:
+            return super()._limit_basis_spend()
+        if self.fallback is None and self.warn_at is None:
+            # Only the hard cap is checked locally; check_and_add has already
+            # admitted this spend for the current window, so skip the lookup.
+            return 0.0
+        budget_name = (
+            f"{self.name}:{self._tenant_id}" if self._tenant_id else (self.name or "unnamed")
+        )
+        try:
+            return float(self._backend.get_state(budget_name).get("usd", 0.0))
+        except Exception:  # noqa: BLE001 — a state lookup must never break the LLM call
+            return 0.0
+
     def summary_data(self) -> dict[str, object]:
         data = super().summary_data()
         data["tenant_id"] = self._tenant_id

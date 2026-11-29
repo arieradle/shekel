@@ -598,3 +598,126 @@ def test_otel_window_resets_emit_guard():
     adapter = _OtelMetricsAdapter(mock_meter)
     # Should not raise
     adapter.on_window_reset({"budget_name": "test"})
+
+
+# ---------------------------------------------------------------------------
+# Rolling-window enforcement through the Budget API (not just the backend)
+# ---------------------------------------------------------------------------
+
+
+def test_reused_temporal_budget_allows_spend_after_window_expires():
+    """Lifetime spend above max_usd must not block a fresh window."""
+    from shekel import budget
+
+    t0 = 1000.0
+    b = budget(max_usd=5.0, window_seconds=3600, name="reuse_window")
+    with patch("time.monotonic", return_value=t0):
+        with b:
+            b._record_spend(4.0, "gpt-4o", {"input": 0, "output": 0})
+    with patch("time.monotonic", return_value=t0 + 3601.0):
+        with b:
+            b._record_spend(4.0, "gpt-4o", {"input": 0, "output": 0})  # must not raise
+    assert b.spent == pytest.approx(8.0)
+
+
+def test_long_running_temporal_context_spans_windows():
+    """A single with-block that outlives the window keeps working in the new window."""
+    from shekel import budget
+
+    t0 = 1000.0
+    b = budget(max_usd=5.0, window_seconds=3600, name="long_ctx")
+    with b:
+        with patch("time.monotonic", return_value=t0):
+            b._record_spend(4.0, "gpt-4o", {"input": 0, "output": 0})
+        with patch("time.monotonic", return_value=t0 + 3601.0):
+            b._record_spend(4.0, "gpt-4o", {"input": 0, "output": 0})  # must not raise
+
+
+def test_temporal_budget_still_raises_within_window():
+    from shekel import budget
+    from shekel.exceptions import BudgetExceededError
+
+    b = budget(max_usd=5.0, window_seconds=3600, name="same_window")
+    with patch("time.monotonic", return_value=1000.0):
+        with b:
+            b._record_spend(4.0, "gpt-4o", {"input": 0, "output": 0})
+            with pytest.raises(BudgetExceededError):
+                b._record_spend(2.0, "gpt-4o", {"input": 0, "output": 0})
+
+
+def test_temporal_fallback_threshold_uses_window_spend():
+    """Fallback activates on window spend, not lifetime spend."""
+    from shekel import budget
+
+    t0 = 1000.0
+    b = budget(
+        max_usd=5.0,
+        window_seconds=3600,
+        name="fb_window",
+        fallback={"at_pct": 0.8, "model": "gpt-4o-mini"},
+    )
+    with patch("time.monotonic", return_value=t0):
+        with b:
+            b._record_spend(3.0, "gpt-4o", {"input": 0, "output": 0})
+    with patch("time.monotonic", return_value=t0 + 3601.0):
+        with b:
+            b._record_spend(3.0, "gpt-4o", {"input": 0, "output": 0})
+    assert b.model_switched is False  # 3.0 of 5.0 in the current window, below 80%
+
+
+def test_temporal_warn_uses_window_spend():
+    from shekel import budget
+
+    warned: list[float] = []
+    t0 = 1000.0
+    b = budget(
+        max_usd=5.0,
+        window_seconds=3600,
+        name="warn_window",
+        warn_at=0.9,
+        on_warn=lambda spent, limit: warned.append(spent),
+    )
+    with patch("time.monotonic", return_value=t0):
+        with b:
+            b._record_spend(3.0, "gpt-4o", {"input": 0, "output": 0})
+    with patch("time.monotonic", return_value=t0 + 3601.0):
+        with b:
+            b._record_spend(3.0, "gpt-4o", {"input": 0, "output": 0})
+    assert warned == []
+
+
+def test_temporal_warn_fires_on_window_spend():
+    from shekel import budget
+
+    warned: list[float] = []
+    b = budget(
+        max_usd=5.0,
+        window_seconds=3600,
+        name="warn_fires",
+        warn_at=0.5,
+        on_warn=lambda spent, limit: warned.append(spent),
+    )
+    with patch("time.monotonic", return_value=1000.0):
+        with b:
+            b._record_spend(3.0, "gpt-4o", {"input": 0, "output": 0})
+    assert warned == [pytest.approx(3.0)]
+
+
+def test_temporal_window_spend_survives_backend_state_error():
+    """If the backend can't report state, local checks don't crash the call."""
+    from shekel._temporal import InMemoryBackend, TemporalBudget
+
+    backend = InMemoryBackend()
+    b = TemporalBudget(
+        max_usd=5.0, window_seconds=3600, name="state_err", backend=backend, warn_at=0.5
+    )
+    with patch.object(backend, "get_state", side_effect=RuntimeError("down")):
+        with b:
+            b._record_spend(1.0, "gpt-4o", {"input": 0, "output": 0})  # must not raise
+
+
+def test_temporal_budget_without_usd_cap_uses_lifetime_spend():
+    from shekel import budget
+
+    b = budget(max_llm_calls=10, window_seconds=3600, name="calls_only")
+    assert b._limit_basis_spend() == b.spent

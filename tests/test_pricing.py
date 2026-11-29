@@ -274,7 +274,7 @@ def test_prices_json_schema() -> None:
 
 
 def test_list_models_returns_ten() -> None:
-    assert len(list_models()) == 19
+    assert len(list_models()) == 21
 
 
 def test_anthropic_model_in_list() -> None:
@@ -306,3 +306,22 @@ def test_llama_model_direct_lookup() -> None:
     """llama-3.1-8b-instant resolves via bundled prices.json."""
     cost = calculate_cost("llama-3.1-8b-instant", 1000, 500)
     assert cost == pytest.approx(1000 / 1000 * 0.00005 + 500 / 1000 * 0.00008)
+
+
+def test_gemini_3_5_flash_lite_priced() -> None:
+    """gemini-3.5-flash-lite (successor to the retired 2.x flash-lite) is bundled."""
+    cost = calculate_cost("gemini-3.5-flash-lite", 1000, 500)
+    assert cost == pytest.approx(1000 / 1000 * 0.0003 + 500 / 1000 * 0.0025)
+
+
+def test_gemini_3_5_flash_lite_via_litellm_prefix() -> None:
+    assert calculate_cost("gemini/gemini-3.5-flash-lite", 1000, 500) == pytest.approx(
+        calculate_cost("gemini-3.5-flash-lite", 1000, 500)
+    )
+
+
+def test_groq_gpt_oss_20b_priced() -> None:
+    """Groq's openai/gpt-oss-20b resolves both bare and with the groq/ prefix."""
+    expected = 1000 / 1000 * 0.000075 + 500 / 1000 * 0.0003
+    assert calculate_cost("openai/gpt-oss-20b", 1000, 500) == pytest.approx(expected)
+    assert calculate_cost("groq/openai/gpt-oss-20b", 1000, 500) == pytest.approx(expected)

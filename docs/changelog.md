@@ -11,6 +11,34 @@ tags:
 
 All notable changes to this project are documented here. For detailed information, see [CHANGELOG.md](https://github.com/arieradle/shekel/blob/main/CHANGELOG.md) on GitHub.
 
+## [1.3.0] {#130}
+
+### Kubernetes integration and budget enforcement fixes
+
+**Kubernetes integration** (`pip install shekel[k8s]`). Set `KUBERNETES_SERVICE_HOST` and `SHEKEL_BUDGET_NAME`, and the outermost `budget()` in a pod configures itself from the `shekel-budget-{name}` ConfigMap:
+
+- **Config:** `max_usd`, `warn_at`, `max_llm_calls`, fallback and `per_pod_cap`. Priority is ConfigMap < env var < explicit kwarg.
+- **Kill switch:** set `paused: "true"` and the next LLM call raises `BudgetPausedError`.
+- **Spend reporting:** with `backend: k8s`, each pod writes cumulative spend to a `shekel-spend-{pod}` ConfigMap for a controller to aggregate.
+- **Distributed enforcement:** with `backend: redis`, every call is recorded to a shared Redis key. `scope_group_by` and `scope_mode: shared` give pods that share a label value one shared key.
+
+**Behaviour change: one USD cap for LLM and tool spend.** `max_usd` now covers LLM and tool spend together, as the [Tool Budgets](usage/tool-budgets.md) page describes. If you use priced tools, a budget can now stop earlier than in 1.2.0. `b.remaining` subtracts tool spend; `b.spent` still reports LLM spend only.
+
+**Added:** bundled prices for `gemini-3.5-flash-lite` and Groq's `openai/gpt-oss-20b`, which replace models their providers have retired.
+
+**Fixed:**
+
+- **Rolling-window budgets** (`budget(max_usd=5, window_seconds=3600, name=...)`) no longer raise in a fresh window once lifetime spend passes `max_usd`. `warn_at` and fallback thresholds also use the current window's spend.
+- **Tool USD checks** include LLM spend, respect a nested child's auto-capped limit, and apply to `@tool(price=...)` without also listing the tool in `tool_prices`.
+- **Nested budgets in Kubernetes:** only the outermost budget loads the pod's ConfigMap. Children no longer inherit the pod-wide `max_usd` or start their own threads, and their spend goes to the outermost budget's kill switch, spend report, per-pod cap and Redis key.
+- **Distributed Redis accounting** records every call, including ones that trip the per-pod cap, call limit or spend velocity first.
+- **The K8s spend reporter** keeps its cumulative totals when a budget is re-entered, instead of resetting the pod's reported spend to $0.
+- `shekel.__version__` matches the installed package version.
+
+[Full CHANGELOG →](https://github.com/arieradle/shekel/blob/main/CHANGELOG.md#130---2026-11-29)
+
+---
+
 ## [1.2.0] {#120}
 
 ### AutoGen Adapter and Per-Tenant Budget Enforcement

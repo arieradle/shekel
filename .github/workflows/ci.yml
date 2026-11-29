@@ -61,8 +61,11 @@ jobs:
   test:
     needs: detect-changes
     if: needs.detect-changes.outputs.docs-only == 'false'
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) no longer provides Python 3.9; keep 3.9 on 24.04
+    # while requires-python still includes it.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
 

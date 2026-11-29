@@ -36,6 +36,10 @@ pytestmark = pytest.mark.skipif(not GENAI_AVAILABLE, reason="google-genai not in
 # ---------------------------------------------------------------------------
 
 
+# Google retires models regularly; override without a code change via env var.
+_GEMINI_MODEL = os.environ.get("SHEKEL_TEST_GEMINI_MODEL_SDK", "gemini-3.5-flash-lite")
+
+
 class TestGeminiSDKRealIntegration:
     """Tests that call the real Gemini API via the google-genai SDK."""
 
@@ -68,7 +72,7 @@ class TestGeminiSDKRealIntegration:
         try:
             with budget(max_usd=1.00) as b:
                 response = client.models.generate_content(
-                    model="gemini-2.0-flash-lite",
+                    model=_GEMINI_MODEL,
                     contents="Say hello in one word.",
                 )
             assert response is not None
@@ -86,7 +90,7 @@ class TestGeminiSDKRealIntegration:
             with budget(max_usd=1.00) as b:
                 chunks = list(
                     client.models.generate_content_stream(
-                        model="gemini-2.0-flash-lite",
+                        model=_GEMINI_MODEL,
                         contents="Count to three.",
                     )
                 )
@@ -108,7 +112,7 @@ class TestGeminiSDKRealIntegration:
                     price_per_1k_tokens={"input": 100.0, "output": 100.0},
                 ):
                     client.models.generate_content(
-                        model="gemini-2.0-flash-lite",
+                        model=_GEMINI_MODEL,
                         contents="Hello.",
                     )
         except Exception as exc:
@@ -124,7 +128,7 @@ class TestGeminiSDKRealIntegration:
             with budget(max_usd=5.00, name="outer") as outer:
                 with budget(max_usd=1.00, name="inner") as inner:
                     client.models.generate_content(
-                        model="gemini-2.0-flash-lite",
+                        model=_GEMINI_MODEL,
                         contents="Say yes.",
                     )
             assert inner.spent > 0
@@ -141,11 +145,11 @@ class TestGeminiSDKRealIntegration:
         try:
             with budget(
                 max_usd=0.001,
-                fallback={"at_pct": 0.01, "model": "gemini-2.0-flash-lite"},
+                fallback={"at_pct": 0.01, "model": _GEMINI_MODEL},
             ) as b:
                 try:
                     client.models.generate_content(
-                        model="gemini-2.0-flash",
+                        model=_GEMINI_MODEL,
                         contents="Say hi.",
                     )
                 except BudgetExceededError:

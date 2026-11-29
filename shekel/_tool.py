@@ -32,7 +32,7 @@ def _wrap_sync(
             elif decorator_price is not None:
                 price = decorator_price
             active._check_loop_guard(name, "manual")
-            active._check_tool_limit(name, "manual")
+            active._check_tool_limit(name, "manual", decorator_price)
             result = fn(*args, **kwargs)
             active._record_tool_call(name, price if price is not None else 0.0, "manual")
             return result
@@ -54,7 +54,7 @@ def _wrap_async(
             elif decorator_price is not None:
                 price = decorator_price
             active._check_loop_guard(name, "manual")
-            active._check_tool_limit(name, "manual")
+            active._check_tool_limit(name, "manual", decorator_price)
             result = await fn(*args, **kwargs)
             active._record_tool_call(name, price if price is not None else 0.0, "manual")
             return result
@@ -76,7 +76,7 @@ def _wrap_callable(obj: Any, name: str, decorator_price: float | None) -> Callab
             elif decorator_price is not None:
                 price = decorator_price
             active._check_loop_guard(name, "manual")
-            active._check_tool_limit(name, "manual")
+            active._check_tool_limit(name, "manual", decorator_price)
             result = original_call(*args, **kwargs)
             active._record_tool_call(name, price if price is not None else 0.0, "manual")
             return result

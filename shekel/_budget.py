@@ -316,6 +316,7 @@ class Budget:
         self._k8s_budget_name: str | None = None
         self._k8s_namespace: str | None = None
         self._k8s_poll_interval: float = 10.0
+        self._k8s_applied_fields: list[str] = []
         try:
             from shekel.integrations.kubernetes import apply_k8s_config  # noqa: PLC0415
 
@@ -397,6 +398,7 @@ class Budget:
         _patch.apply_patches()
 
         if current_budget is not None:
+            self._detach_k8s()
             self.parent = current_budget
             self._depth = current_budget._depth + 1
             current_budget.children.append(self)
@@ -545,6 +547,7 @@ class Budget:
         _patch.apply_patches()
 
         if current_budget is not None:
+            self._detach_k8s()
             self.parent = current_budget
             self._depth = current_budget._depth + 1
             current_budget.children.append(self)
@@ -674,12 +677,13 @@ class Budget:
     # ------------------------------------------------------------------
 
     def _record_spend(self, cost: float, model: str, tokens: dict[str, int]) -> None:
-        if self._paused_externally:
+        owner = self._k8s_owner()
+        if owner._paused_externally:
             from shekel.exceptions import BudgetPausedError  # noqa: PLC0415
 
             raise BudgetPausedError(
                 spent=self._spent,
-                limit=self.max_usd or 0.0,
+                limit=owner.max_usd or 0.0,
                 model=model,
                 tokens=tokens,
             )
@@ -709,30 +713,38 @@ class Budget:
         )
         self._calls_made += 1
         self._append_velocity_entry(cost)
-        if self._k8s_reporter is not None:
-            self._k8s_reporter.on_spend(cost)
+        if owner._k8s_reporter is not None:
+            owner._k8s_reporter.on_spend(cost)
+        # Distributed accounting runs first: the call has already been paid for, so
+        # the shared Redis counter must see it even when a local check raises below.
+        self._check_redis_limit(cost)
         self._check_velocity_warn()
         self._check_velocity_limit()
         self._check_warn()
         self._check_limit()
         self._check_call_limit()
         self._check_per_pod_limit()
-        self._check_redis_limit(cost)
+
+    def _limit_basis_spend(self) -> float:
+        """USD that ``max_usd`` / ``warn_at`` / fallback thresholds compare against.
+
+        ``max_usd`` is one cap on LLM + tool spend. TemporalBudget overrides this
+        to report spend in the current rolling window.
+        """
+        return self._spent + self._tool_spent
 
     def _check_warn(self) -> None:
         effective_limit = self._effective_limit
-        if (
-            self.warn_at is not None
-            and effective_limit is not None
-            and not self._warn_fired
-            and self._spent >= effective_limit * self.warn_at
-        ):
+        if self.warn_at is None or effective_limit is None or self._warn_fired:
+            return
+        spent = self._limit_basis_spend()
+        if spent >= effective_limit * self.warn_at:
             self._warn_fired = True
             if self.on_warn is not None:
-                self.on_warn(self._spent, effective_limit)
+                self.on_warn(spent, effective_limit)
             else:
                 warnings.warn(
-                    f"shekel: ${self._spent:.4f} spent — "
+                    f"shekel: ${spent:.4f} spent — "
                     f"{self.warn_at * 100:.0f}% of ${effective_limit:.2f} budget reached.",
                     stacklevel=4,
                 )
@@ -773,9 +785,10 @@ class Budget:
         if effective_limit is None:
             return
 
-        budget_exceeded = self._spent > effective_limit
+        spent = self._limit_basis_spend()
+        budget_exceeded = spent > effective_limit
         fallback_threshold_met = (
-            self.fallback is not None and self._spent >= effective_limit * self.fallback["at_pct"]
+            self.fallback is not None and spent >= effective_limit * self.fallback["at_pct"]
         )
 
         if (
@@ -792,9 +805,7 @@ class Budget:
             if self.warn_only:
                 self._check_warn()  # fire warning callback if threshold set
                 return
-            raise BudgetExceededError(
-                self._spent, effective_limit, self._last_model, self._last_tokens
-            )
+            raise BudgetExceededError(spent, effective_limit, self._last_model, self._last_tokens)
 
     def _check_call_limit_for_fallback(self) -> None:
         """Called BEFORE the API call. Activates fallback if call-count threshold is reached.
@@ -826,11 +837,74 @@ class Budget:
                 self._last_tokens,
             )
 
+    def _has_k8s_state(self) -> bool:
+        return (
+            self._k8s_budget_name is not None
+            or self._k8s_redis_backend is not None
+            or self._per_pod_cap_usd is not None
+            or self._k8s_reporter is not None
+        )
+
+    def _k8s_owner(self) -> Budget:
+        """Nearest budget (self or ancestor) holding the pod's K8s state.
+
+        Only the outermost budget loads the ConfigMap; nested children route
+        kill-switch, spend reporting, per-pod cap and Redis accounting to it.
+        """
+        node: Budget | None = self
+        while node is not None:
+            if node._has_k8s_state():
+                return node
+            node = node.parent
+        return self
+
+    def _pod_spend(self, owner: Budget) -> float:
+        """Spend in this pod under *owner*, including still-open descendants.
+
+        A child's spend is added to its parent only on exit, so sum ``_spent``
+        along the active chain from self up to owner.
+        """
+        total = 0.0
+        node: Budget | None = self
+        while node is not None:
+            total += node._spent
+            if node is owner:
+                break
+            node = node.parent
+        return total
+
+    def _detach_k8s(self) -> None:
+        """Drop K8s state from a budget entered as a nested child.
+
+        Covers a child constructed before its parent was active: undo values it
+        took from the ConfigMap and stop its threads so the owner stays the only
+        source of truth for the pod.
+        """
+        if not self._has_k8s_state():
+            return
+        for field_name in self._k8s_applied_fields:
+            setattr(self, field_name, None)
+        self._k8s_applied_fields = []
+        if self._k8s_poller is not None:
+            self._k8s_poller.stop()
+        if self._k8s_reporter is not None:
+            self._k8s_reporter.stop()
+        self._paused_externally = False
+        self._k8s_poller = None
+        self._k8s_reporter = None
+        self._per_pod_cap_usd = None
+        self._k8s_redis_backend = None
+        self._k8s_redis_name = None
+        self._k8s_budget_name = None
+        self._k8s_namespace = None
+
     def _check_per_pod_limit(self) -> None:
         """Enforce the per-pod USD cap set via ConfigMap per_pod_cap (SHEK-26)."""
-        if self._per_pod_cap_usd is None:
+        owner = self._k8s_owner()
+        if owner._per_pod_cap_usd is None:
             return
-        if self._spent > self._per_pod_cap_usd:
+        pod_spent = self._pod_spend(owner)
+        if pod_spent > owner._per_pod_cap_usd:
             self._emit_budget_exceeded_event()
             if self.warn_only:
                 self._check_warn()
@@ -838,18 +912,19 @@ class Budget:
             from shekel.exceptions import BudgetExceededError  # noqa: PLC0415
 
             raise BudgetExceededError(
-                self._spent, self._per_pod_cap_usd, self._last_model, self._last_tokens
+                pod_spent, owner._per_pod_cap_usd, self._last_model, self._last_tokens
             )
 
     def _check_redis_limit(self, cost: float) -> None:
         """Distributed enforcement via Redis backend (SHEK-30)."""
-        if self._k8s_redis_backend is None or self._k8s_redis_name is None:
+        owner = self._k8s_owner()
+        if owner._k8s_redis_backend is None or owner._k8s_redis_name is None:
             return
-        allowed, exceeded = self._k8s_redis_backend.check_and_add(
-            self._k8s_redis_name,
+        allowed, exceeded = owner._k8s_redis_backend.check_and_add(
+            owner._k8s_redis_name,
             {"usd": cost},
-            {"usd": self.max_usd},
-            {"usd": self._k8s_redis_window_seconds},
+            {"usd": owner.max_usd},
+            {"usd": owner._k8s_redis_window_seconds},
         )
         if not allowed:
             self._emit_budget_exceeded_event()
@@ -860,7 +935,7 @@ class Budget:
 
             raise BudgetExceededError(
                 self._spent,
-                self.max_usd or 0.0,
+                owner.max_usd or 0.0,
                 self._last_model,
                 self._last_tokens,
                 exceeded_counter=exceeded,
@@ -891,6 +966,7 @@ class Budget:
         if self._k8s_reporter is not None and not self._k8s_reporter.is_alive():
             from shekel.integrations.kubernetes import KubernetesSpendReporter  # noqa: PLC0415
 
+            previous = self._k8s_reporter
             reporter = KubernetesSpendReporter(
                 budget_name=self._k8s_budget_name,
                 namespace=self._k8s_namespace or "",
@@ -898,6 +974,12 @@ class Budget:
                 flush_every_usd=self._k8s_flush_every_usd,
                 group_value=self._k8s_group_value,
             )
+            # The spend report is cumulative per pod: carry totals over so the
+            # first flush after re-entry doesn't overwrite them with a lower value.
+            with previous._lock:
+                reporter._total_spent = previous._total_spent
+                reporter._total_calls = previous._total_calls
+                reporter._last_flush_spent = previous._last_flush_spent
             reporter.start()
             self._k8s_reporter = reporter
 
@@ -1017,11 +1099,14 @@ class Budget:
     # Tool budget enforcement (v0.2.8)
     # ------------------------------------------------------------------
 
-    def _check_tool_limit(self, tool_name: str, framework: str) -> None:
+    def _check_tool_limit(
+        self, tool_name: str, framework: str, default_price: float | None = None
+    ) -> None:
         """Pre-dispatch check: raise ToolBudgetExceededError if limit reached.
 
         Called BEFORE the tool executes — the tool never runs when budget is exceeded.
-        Also checks USD limit when tool_prices are configured.
+        Also checks the USD limit (LLM + tool spend) when the tool has a price, from
+        ``tool_prices`` or else ``default_price`` (e.g. the ``@tool(price=...)`` value).
         """
         limit = self._effective_tool_call_limit
         if limit is not None and self._tool_calls_made >= limit:
@@ -1036,20 +1121,24 @@ class Budget:
                     framework=framework,
                 )
 
-        # Also check USD limit if tool_prices configured for this tool
-        if self.max_usd is not None and self.tool_prices is not None:
-            price = self.tool_prices.get(tool_name)
-            if price is not None and self._tool_spent + price > self.max_usd:
-                self._emit_tool_budget_exceeded_event(tool_name, framework)
-                if not self.warn_only:
-                    raise ToolBudgetExceededError(
-                        tool_name=tool_name,
-                        calls_used=self._tool_calls_made,
-                        calls_limit=limit,
-                        usd_spent=self._tool_spent,
-                        usd_limit=self.max_usd,
-                        framework=framework,
-                    )
+        # USD limit is shared by LLM and tool spend
+        usd_limit = self._effective_limit
+        if usd_limit is None:
+            return
+        price = default_price
+        if self.tool_prices is not None and tool_name in self.tool_prices:
+            price = self.tool_prices[tool_name]
+        if price is not None and self._limit_basis_spend() + price > usd_limit:
+            self._emit_tool_budget_exceeded_event(tool_name, framework)
+            if not self.warn_only:
+                raise ToolBudgetExceededError(
+                    tool_name=tool_name,
+                    calls_used=self._tool_calls_made,
+                    calls_limit=limit,
+                    usd_spent=self._tool_spent,
+                    usd_limit=usd_limit,
+                    framework=framework,
+                )
 
     def _record_tool_call(self, tool_name: str, cost: float, framework: str) -> None:
         """Post-dispatch: record the tool call and emit events."""
@@ -1189,7 +1278,7 @@ class Budget:
         """Remaining USD budget (based on effective limit), or None if track-only mode."""
         if self._effective_limit is None:
             return None
-        return max(0.0, self._effective_limit - self._spent)
+        return max(0.0, self._effective_limit - self._spent - self._tool_spent)
 
     @property
     def limit(self) -> float | None:

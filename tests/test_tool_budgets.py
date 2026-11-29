@@ -2670,3 +2670,105 @@ class TestLoopGuardThroughProviders:
         finally:
             sys.modules.pop("agents", None)
             sys.modules.pop("agents.tool", None)
+
+
+# ---------------------------------------------------------------------------
+# max_usd is a single cap on LLM + tool spend
+# ---------------------------------------------------------------------------
+
+
+class TestCombinedUsdCap:
+    def test_decorator_price_enforced_against_max_usd(self) -> None:
+        """@tool(price=...) alone (no budget tool_prices) is checked against max_usd."""
+        from shekel._tool import tool
+        from shekel.exceptions import ToolBudgetExceededError
+
+        calls: list[int] = []
+
+        @tool(price=1.0)
+        def expensive() -> str:
+            calls.append(1)
+            return "ok"
+
+        with pytest.raises(ToolBudgetExceededError):
+            with budget(max_usd=1.5):
+                expensive()
+                expensive()  # $2.00 total — must be blocked before running
+        assert len(calls) == 1
+
+    def test_tool_check_includes_llm_spend(self) -> None:
+        from shekel._tool import tool
+        from shekel.exceptions import ToolBudgetExceededError
+
+        calls: list[int] = []
+
+        @tool(price=0.50)
+        def search() -> str:
+            calls.append(1)
+            return "ok"
+
+        with pytest.raises(ToolBudgetExceededError):
+            with budget(max_usd=1.0) as b:
+                b._record_spend(0.80, "gpt-4o", {"input": 0, "output": 0})
+                search()  # $0.80 LLM + $0.50 tool > $1.00
+        assert calls == []
+
+    def test_llm_check_includes_tool_spend(self) -> None:
+        from shekel._tool import tool
+        from shekel.exceptions import BudgetExceededError
+
+        @tool(price=0.80)
+        def search() -> str:
+            return "ok"
+
+        with pytest.raises(BudgetExceededError):
+            with budget(max_usd=1.0) as b:
+                search()
+                b._record_spend(0.30, "gpt-4o", {"input": 0, "output": 0})
+
+    def test_remaining_accounts_for_tool_spend(self) -> None:
+        from shekel._tool import tool
+
+        @tool(price=0.25)
+        def search() -> str:
+            return "ok"
+
+        with budget(max_usd=1.0) as b:
+            search()
+            assert b.remaining == pytest.approx(0.75)
+
+    def test_tool_check_uses_auto_capped_child_limit(self) -> None:
+        from shekel._tool import tool
+        from shekel.exceptions import ToolBudgetExceededError
+
+        @tool(price=0.50)
+        def search() -> str:
+            return "ok"
+
+        with budget(max_usd=1.0, name="parent") as parent:
+            parent._record_spend(0.80, "gpt-4o", {"input": 0, "output": 0})
+            with pytest.raises(ToolBudgetExceededError):
+                with budget(max_usd=5.0, name="child"):  # auto-capped to $0.20
+                    search()
+
+    def test_budget_tool_prices_override_decorator_price_in_check(self) -> None:
+        from shekel._tool import tool
+
+        @tool(price=5.0)
+        def search() -> str:
+            return "ok"
+
+        with budget(max_usd=1.0, tool_prices={"search": 0.10}) as b:
+            search()  # budget price ($0.10) wins over decorator ($5.00)
+        assert b.tool_spent == pytest.approx(0.10)
+
+    def test_warn_only_tool_usd_overage_does_not_raise(self) -> None:
+        from shekel._tool import tool
+
+        @tool(price=1.0)
+        def search() -> str:
+            return "ok"
+
+        with budget(max_usd=0.5, warn_only=True) as b:
+            search()
+        assert b.tool_calls_used == 1

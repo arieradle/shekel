@@ -376,6 +376,8 @@ Install `shekel[all-models]` for [400+ models via tokencost](https://github.com/
 
 See [CHANGELOG](changelog.md) for the full release history.
 
+**v1.3.0** — Kubernetes integration (ConfigMap config, kill switch, spend reporting, shared Redis caps); fixes for rolling-window budgets and the combined LLM + tool USD cap
+**v1.2.0** — AutoGen adapter, per-tenant budgets, `shekel tenants` CLI
 **v1.1.0** — Loop Guard, Spend Velocity, OpenAI Agents SDK per-agent circuit breaking
 **v1.0.2** — LangGraph node caps, CrewAI agent/task caps, LangChain chain caps, Redis distributed budgets
 **v0.2.9** — CLI `shekel run`; Docker support

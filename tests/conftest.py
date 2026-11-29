@@ -4,6 +4,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+# Import modules that shekel otherwise loads lazily, so they are in sys.modules
+# before any test runs. A module first imported inside
+# patch.dict("sys.modules", ...) is dropped when the patch exits, and the next
+# import creates a second module object. mock.patch("shekel.integrations
+# .kubernetes.X") can then patch a different object than the one Budget uses.
+import shekel.integrations.kubernetes  # noqa: F401, E402
+
 
 def make_openai_response(model: str, input_tokens: int, output_tokens: int) -> MagicMock:
     response = MagicMock()
