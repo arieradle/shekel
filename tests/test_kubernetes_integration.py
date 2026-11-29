@@ -463,6 +463,28 @@ class TestPollThread:
 # ---------------------------------------------------------------------------
 
 
+def _modules_without_kubernetes() -> dict[str, Any]:
+    """sys.modules minus the third-party kubernetes package.
+
+    Only drop ``kubernetes`` / ``kubernetes.*``: also dropping
+    ``shekel.integrations.kubernetes`` makes Budget re-import it as a second
+    module object, which leaves the package attribute and sys.modules pointing
+    at different copies after the patch exits (mock.patch on Python < 3.11 then
+    patches the wrong one).
+    """
+    return {
+        k: v
+        for k, v in sys.modules.items()
+        if k != "kubernetes" and not k.startswith("kubernetes.")
+    }
+
+
+def _assert_single_k8s_module() -> None:
+    import shekel.integrations
+
+    assert sys.modules["shekel.integrations.kubernetes"] is shekel.integrations.kubernetes
+
+
 class TestKubernetesPackageAbsent:
     def test_missing_kubernetes_package_no_crash(self) -> None:
         """If kubernetes is not installed, Budget construction doesn't crash."""
@@ -471,7 +493,7 @@ class TestKubernetesPackageAbsent:
         env = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "SHEKEL_BUDGET_NAME": "b"}
 
         # Remove kubernetes from sys.modules entirely
-        modules_without_k8s = {k: v for k, v in sys.modules.items() if "kubernetes" not in k}
+        modules_without_k8s = _modules_without_kubernetes()
         modules_without_k8s["kubernetes"] = None  # type: ignore[assignment]
 
         with patch.dict("os.environ", env, clear=False):
@@ -480,6 +502,7 @@ class TestKubernetesPackageAbsent:
 
         assert b.max_usd == pytest.approx(1.00)
         assert b._k8s_poller is None
+        _assert_single_k8s_module()
 
     def test_missing_kubernetes_logs_warning(self, caplog: pytest.LogCaptureFixture) -> None:
         import logging
@@ -487,7 +510,7 @@ class TestKubernetesPackageAbsent:
         from shekel._budget import Budget
 
         env = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "SHEKEL_BUDGET_NAME": "b"}
-        modules_without_k8s = {k: v for k, v in sys.modules.items() if "kubernetes" not in k}
+        modules_without_k8s = _modules_without_kubernetes()
         modules_without_k8s["kubernetes"] = None  # type: ignore[assignment]
 
         with caplog.at_level(logging.WARNING, logger="shekel.integrations.kubernetes"):
@@ -496,6 +519,7 @@ class TestKubernetesPackageAbsent:
                     Budget(max_usd=1.00)
 
         assert any("kubernetes" in r.message.lower() for r in caplog.records)
+        _assert_single_k8s_module()
 
 
 # ---------------------------------------------------------------------------
