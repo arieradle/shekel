@@ -397,8 +397,11 @@ class TestPollThread:
                         )
                     ),
                 ):
-                    with Budget() as b:
-                        poller = b._k8s_poller
+                    b = Budget()
+                # Enter outside the builtins.open patch: entering may lazily import
+                # modules that read bundled JSON files.
+                with b:
+                    poller = b._k8s_poller
 
         assert poller._stop_event.is_set()
 
@@ -1583,3 +1586,207 @@ class TestKubernetesSpendReporter:
 
         assert r._total_spent == pytest.approx(10.0)
         assert r._total_calls == 1000
+
+
+# ---------------------------------------------------------------------------
+# Distributed (Redis) accounting must see every call, even ones that trip a
+# local limit first
+# ---------------------------------------------------------------------------
+
+
+class TestRedisAccountingOrder:
+    def _budget_with_redis(self, **kwargs: Any) -> tuple[Any, MagicMock]:
+        from shekel import Budget
+
+        b = Budget(**kwargs)
+        backend = MagicMock()
+        backend.check_and_add.return_value = (True, None)
+        b._k8s_redis_backend = backend
+        b._k8s_redis_name = "shekel:ns:budget"
+        return b, backend
+
+    def test_per_pod_cap_trip_still_records_to_redis(self) -> None:
+        from shekel.exceptions import BudgetExceededError
+
+        b, backend = self._budget_with_redis(max_usd=10.0)
+        b._per_pod_cap_usd = 0.05
+        with b:
+            with pytest.raises(BudgetExceededError):
+                b._record_spend(0.10, "gpt-4o", {"input": 10, "output": 5})
+        backend.check_and_add.assert_called_once()
+
+    def test_call_limit_trip_still_records_to_redis(self) -> None:
+        from shekel.exceptions import BudgetExceededError
+
+        b, backend = self._budget_with_redis(max_usd=10.0, max_llm_calls=1)
+        with b:
+            b._record_spend(0.01, "gpt-4o", {"input": 1, "output": 1})
+            with pytest.raises(BudgetExceededError):
+                b._record_spend(0.01, "gpt-4o", {"input": 1, "output": 1})
+        assert backend.check_and_add.call_count == 2
+
+    def test_velocity_trip_still_records_to_redis(self) -> None:
+        from shekel.exceptions import SpendVelocityExceededError
+
+        b, backend = self._budget_with_redis(max_usd=10.0, max_velocity="$0.05/min")
+        with b:
+            with pytest.raises(SpendVelocityExceededError):
+                b._record_spend(0.10, "gpt-4o", {"input": 10, "output": 5})
+        backend.check_and_add.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Spend reporter must keep cumulative totals across Budget re-entry
+# ---------------------------------------------------------------------------
+
+
+class TestReporterTotalsAcrossReentry:
+    def test_restarted_reporter_keeps_cumulative_totals(self) -> None:
+        b = _budget_with_k8s({"max_usd": "10.00", "backend": "k8s"})
+        with b:
+            b._record_spend(0.30, "gpt-4o", {"input": 10, "output": 5})
+        first = b._k8s_reporter
+        first.join(timeout=2.0)
+        with b:
+            b._record_spend(0.20, "gpt-4o", {"input": 10, "output": 5})
+            assert b._k8s_reporter is not first
+            assert b._k8s_reporter._total_spent == pytest.approx(0.50)
+            assert b._k8s_reporter._total_calls == 2
+            assert b._k8s_reporter._last_flush_spent == pytest.approx(first._last_flush_spent)
+
+
+# ---------------------------------------------------------------------------
+# Nested budgets: only the outermost budget owns the pod's K8s configuration
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _k8s_env(configmap_data: dict[str, str]) -> Iterator[MagicMock]:
+    """K8s env vars + mocked kubernetes module, without patching builtins.open."""
+    k8s_mock = _make_k8s_mock(configmap_data)
+    env = {
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "SHEKEL_BUDGET_NAME": "test-budget",
+        "SHEKEL_BUDGET_NAMESPACE": "default",
+        "HOSTNAME": "pod-1",
+    }
+    with patch.dict("os.environ", env, clear=False):
+        with patch.dict(
+            "sys.modules",
+            {
+                "kubernetes": k8s_mock,
+                "kubernetes.client": k8s_mock.client,
+                "kubernetes.config": k8s_mock.config,
+            },
+        ):
+            yield k8s_mock
+
+
+def _spend_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith("shekel-k8s-") and t.is_alive()]
+
+
+class TestNestedK8sBudgets:
+    def test_child_created_inside_parent_does_not_inherit_configmap_cap(self) -> None:
+        from shekel import budget
+
+        with _k8s_env({"max_usd": "10.00"}):
+            with budget(name="root") as root:
+                assert root.max_usd == pytest.approx(10.0)
+                with budget(name="research") as child:
+                    assert child.max_usd is None
+                    assert child._k8s_poller is None
+                    assert child._k8s_reporter is None
+
+    def test_pre_constructed_child_drops_k8s_config_when_nested(self) -> None:
+        from shekel import budget
+
+        with _k8s_env({"max_usd": "10.00", "warn_at": "0.5", "backend": "k8s"}):
+            child = budget(name="research")  # built outside any active budget
+            assert child.max_usd == pytest.approx(10.0)
+            with budget(name="root"):
+                with child:
+                    assert child.max_usd is None
+                    assert child.warn_at is None
+                    assert child._k8s_budget_name is None
+                    assert child._k8s_poller is None
+                    assert child._k8s_reporter is None
+
+    def test_pre_constructed_child_keeps_explicit_kwargs_when_nested(self) -> None:
+        from shekel import budget
+
+        with _k8s_env({"max_usd": "10.00", "max_llm_calls": "50"}):
+            child = budget(name="research", max_usd=2.0)
+            assert child.max_llm_calls == 50
+            with budget(name="root"):
+                with child:
+                    assert child.max_usd == pytest.approx(2.0)
+                    assert child.max_llm_calls is None
+
+    def test_child_spend_reported_by_root_reporter(self) -> None:
+        from shekel import budget
+
+        with _k8s_env({"max_usd": "10.00", "backend": "k8s"}):
+            with budget(name="root") as root:
+                with budget(name="research") as child:
+                    child._record_spend(0.40, "gpt-4o", {"input": 1, "output": 1})
+                root._record_spend(0.10, "gpt-4o", {"input": 1, "output": 1})
+                assert root._k8s_reporter._total_spent == pytest.approx(0.50)
+                assert root._k8s_reporter._total_calls == 2
+
+    def test_root_kill_switch_pauses_child_calls(self) -> None:
+        from shekel import budget
+        from shekel.exceptions import BudgetPausedError
+
+        with _k8s_env({"max_usd": "10.00"}):
+            with budget(name="root") as root:
+                with budget(name="research") as child:
+                    root._paused_externally = True
+                    with pytest.raises(BudgetPausedError):
+                        child._record_spend(0.01, "gpt-4o", {"input": 1, "output": 1})
+
+    def test_per_pod_cap_counts_spend_across_active_nesting(self) -> None:
+        from shekel import budget
+        from shekel.exceptions import BudgetExceededError
+
+        with _k8s_env({"per_pod_cap": "1.00"}):
+            with budget(name="root") as root:
+                root._record_spend(0.60, "gpt-4o", {"input": 1, "output": 1})
+                with budget(name="research") as child:
+                    with pytest.raises(BudgetExceededError):
+                        child._record_spend(0.50, "gpt-4o", {"input": 1, "output": 1})
+
+    def test_child_spend_recorded_to_root_redis_key(self) -> None:
+        from shekel import Budget, budget
+
+        root = Budget(max_usd=10.0, name="root")
+        backend = MagicMock()
+        backend.check_and_add.return_value = (True, None)
+        root._k8s_redis_backend = backend
+        root._k8s_redis_name = "shekel:ns:budget"
+        with root:
+            with budget(name="research") as child:
+                child._record_spend(0.25, "gpt-4o", {"input": 1, "output": 1})
+        backend.check_and_add.assert_called_once_with(
+            "shekel:ns:budget", {"usd": 0.25}, {"usd": 10.0}, {"usd": 86400.0}
+        )
+
+    def test_nested_children_start_no_extra_threads(self) -> None:
+        from shekel import budget
+
+        with _k8s_env({"max_usd": "10.00", "backend": "k8s"}):
+            with budget(name="root"):
+                before = len(_spend_threads())
+                with budget(name="a"):
+                    with budget(name="b"):
+                        assert len(_spend_threads()) == before
+
+    async def test_async_pre_constructed_child_drops_k8s_config(self) -> None:
+        from shekel import budget
+
+        with _k8s_env({"max_usd": "10.00"}):
+            child = budget(name="research")
+            async with budget(name="root"):
+                async with child:
+                    assert child.max_usd is None
+                    assert child._k8s_poller is None

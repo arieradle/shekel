@@ -96,6 +96,14 @@ def apply_k8s_config(budget: Budget) -> None:
     if not is_k8s_environment():
         return
 
+    # Only the outermost budget owns the pod's K8s configuration. A budget built
+    # while another is active is a nested child: it must not inherit the pod-wide
+    # cap or start its own poller/reporter; its spend reaches the owner instead.
+    from shekel._context import get_active_budget  # noqa: PLC0415
+
+    if get_active_budget() is not None:
+        return
+
     budget_name = os.environ["SHEKEL_BUDGET_NAME"]
     namespace = _read_namespace()
     budget._k8s_budget_name = budget_name
@@ -109,24 +117,33 @@ def apply_k8s_config(budget: Budget) -> None:
     if cm.get("paused") == "true":
         budget._paused_externally = True
 
+    # Fields filled from env/ConfigMap are recorded so they can be undone if this
+    # budget is later entered as a nested child (see Budget._detach_k8s).
+    applied: list[str] = budget._k8s_applied_fields
+
     # --- max_usd: env var > ConfigMap ---
     if budget.max_usd is None:
         env_val = os.environ.get("AGENT_BUDGET_USD")
         if env_val:
             budget.max_usd = float(env_val)
+            applied.append("max_usd")
         elif "max_usd" in cm:
             budget.max_usd = float(cm["max_usd"])
+            applied.append("max_usd")
 
     # --- warn_at ---
     if budget.warn_at is None and "warn_at" in cm:
         budget.warn_at = float(cm["warn_at"])
+        applied.append("warn_at")
 
     # --- max_llm_calls ---
     if budget.max_llm_calls is None and "max_llm_calls" in cm:
         budget.max_llm_calls = int(cm["max_llm_calls"])
+        applied.append("max_llm_calls")
 
     # --- fallback ---
     if budget.fallback is None and "fallback_model" in cm and "fallback_at_pct" in cm:
+        applied.append("fallback")
         budget.fallback = {
             "model": cm["fallback_model"],
             "at_pct": float(cm["fallback_at_pct"]),
