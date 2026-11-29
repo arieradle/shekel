@@ -30,8 +30,8 @@ except ImportError:
 pytestmark = pytest.mark.skipif(not LITELLM_AVAILABLE, reason="litellm not installed")
 
 # Providers retire models regularly; override without a code change via env vars.
-_GROQ_MODEL = os.environ.get("SHEKEL_TEST_GROQ_MODEL", "groq/llama-3.1-8b-instant")
-_GEMINI_MODEL = os.environ.get("SHEKEL_TEST_GEMINI_MODEL", "gemini/gemini-2.5-flash-lite")
+_GROQ_MODEL = os.environ.get("SHEKEL_TEST_GROQ_MODEL", "groq/openai/gpt-oss-20b")
+_GEMINI_MODEL = os.environ.get("SHEKEL_TEST_GEMINI_MODEL", "gemini/gemini-3.5-flash-lite")
 _HF_MODEL = "huggingface/HuggingFaceH4/zephyr-7b-beta"
 
 

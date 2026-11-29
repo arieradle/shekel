@@ -37,7 +37,7 @@ pytestmark = pytest.mark.skipif(not GENAI_AVAILABLE, reason="google-genai not in
 
 
 # Google retires models regularly; override without a code change via env var.
-_GEMINI_MODEL = os.environ.get("SHEKEL_TEST_GEMINI_MODEL_SDK", "gemini-2.5-flash-lite")
+_GEMINI_MODEL = os.environ.get("SHEKEL_TEST_GEMINI_MODEL_SDK", "gemini-3.5-flash-lite")
 
 
 class TestGeminiSDKRealIntegration:

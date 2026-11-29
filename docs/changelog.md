@@ -17,6 +17,8 @@ All notable changes to this project are documented here. For detailed informatio
 
 **Behaviour change: one USD cap for LLM and tool spend.** `max_usd` now covers LLM and tool spend together, as the [Tool Budgets](usage/tool-budgets.md) page describes. If you use priced tools, a budget can now stop earlier than in 1.2.0. `b.remaining` subtracts tool spend; `b.spent` still reports LLM spend only.
 
+**Added:** bundled prices for `gemini-3.5-flash-lite` and Groq's `openai/gpt-oss-20b`, which replace models their providers have retired.
+
 **Fixed:**
 
 - **Rolling-window budgets** (`budget(max_usd=5, window_seconds=3600, name=...)`) no longer raise in a fresh window once lifetime spend passes `max_usd`. `warn_at` and fallback thresholds also use the current window's spend.

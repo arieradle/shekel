@@ -58,6 +58,10 @@
     "input_per_1k": 0.00125,
     "output_per_1k": 0.01
   },
+  "gemini-3.5-flash-lite": {
+    "input_per_1k": 0.0003,
+    "output_per_1k": 0.0025
+  },
   "llama-3.1-8b-instant": {
     "input_per_1k": 0.00005,
     "output_per_1k": 0.00008
@@ -81,5 +85,9 @@
   "mixtral-8x7b-32768": {
     "input_per_1k": 0.00024,
     "output_per_1k": 0.00024
+  },
+  "openai/gpt-oss-20b": {
+    "input_per_1k": 0.000075,
+    "output_per_1k": 0.0003
   }
 }

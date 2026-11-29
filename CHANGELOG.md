@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.3.0] - Unreleased
 
+### Added
+
+- Bundled prices for `gemini-3.5-flash-lite` ($0.30 / $2.50 per 1M tokens) and Groq's `openai/gpt-oss-20b` ($0.075 / $0.30 per 1M tokens). These replace `gemini-2.x-flash-lite` and Groq's Llama 3.x models, which their providers have retired.
+
 ### Changed
 
 - **`max_usd` now caps LLM and tool spend together**, as the tool-budget docs describe. Budgets that use priced tools (`@tool(price=...)` or `tool_prices`) can now raise earlier than in 1.2.0: a tool call is blocked before it runs when LLM + tool spend plus its price would exceed the limit, and an LLM call raises when LLM + tool spend exceeds it. `b.remaining` now subtracts tool spend. `b.spent` is unchanged (LLM spend only).
