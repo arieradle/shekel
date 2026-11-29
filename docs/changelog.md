@@ -11,9 +11,16 @@ tags:
 
 All notable changes to this project are documented here. For detailed information, see [CHANGELOG.md](https://github.com/arieradle/shekel/blob/main/CHANGELOG.md) on GitHub.
 
-## [1.3.0] (unreleased) {#130}
+## [1.3.0] {#130}
 
-### Budget enforcement fixes
+### Kubernetes integration and budget enforcement fixes
+
+**Kubernetes integration** (`pip install shekel[k8s]`). Set `KUBERNETES_SERVICE_HOST` and `SHEKEL_BUDGET_NAME`, and the outermost `budget()` in a pod configures itself from the `shekel-budget-{name}` ConfigMap:
+
+- **Config:** `max_usd`, `warn_at`, `max_llm_calls`, fallback and `per_pod_cap`. Priority is ConfigMap < env var < explicit kwarg.
+- **Kill switch:** set `paused: "true"` and the next LLM call raises `BudgetPausedError`.
+- **Spend reporting:** with `backend: k8s`, each pod writes cumulative spend to a `shekel-spend-{pod}` ConfigMap for a controller to aggregate.
+- **Distributed enforcement:** with `backend: redis`, every call is recorded to a shared Redis key. `scope_group_by` and `scope_mode: shared` give pods that share a label value one shared key.
 
 **Behaviour change: one USD cap for LLM and tool spend.** `max_usd` now covers LLM and tool spend together, as the [Tool Budgets](usage/tool-budgets.md) page describes. If you use priced tools, a budget can now stop earlier than in 1.2.0. `b.remaining` subtracts tool spend; `b.spent` still reports LLM spend only.
 
@@ -28,7 +35,7 @@ All notable changes to this project are documented here. For detailed informatio
 - **The K8s spend reporter** keeps its cumulative totals when a budget is re-entered, instead of resetting the pod's reported spend to $0.
 - `shekel.__version__` matches the installed package version.
 
-[Full CHANGELOG →](https://github.com/arieradle/shekel/blob/main/CHANGELOG.md#130---unreleased)
+[Full CHANGELOG →](https://github.com/arieradle/shekel/blob/main/CHANGELOG.md#130---2026-11-29)
 
 ---
 
